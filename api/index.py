@@ -1,6 +1,6 @@
 import asyncio
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
@@ -39,16 +39,17 @@ def root():
     }
 
 
+# ==================== CHANGED SECTION 1: get_weather ====================
 @app.get("/api/weather")
 async def get_weather(
     lat: float = Query(..., description="Latitude coordinate", ge=-90, le=90),
     lon: float = Query(..., description="Longitude coordinate", ge=-180, le=180)
 ):
     """
-    Primary aggregation endpoint for surface conditions, 48h meteogram,
-    active watches/warnings, and RainViewer radar loop timestamps.
+    Primary aggregation endpoint for live ASOS station conditions (e.g., KLAF),
+    local-time 48h meteogram, active watches/warnings, and RainViewer radar loop timestamps.
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
         points_url = f"https://api.weather.gov/points/{lat},{lon}"
         try:
             points_resp = await client.get(points_url, headers=NWS_HEADERS)
@@ -65,26 +66,41 @@ async def get_weather(
         wfo = props.get("cwa")
         grid_x = props.get("gridX")
         grid_y = props.get("gridY")
+
         rel_loc = props.get("relativeLocation", {}).get("properties", {})
         city = rel_loc.get("city", "Unknown")
         state = rel_loc.get("state", "")
         location_display = f"{city}, {state}" if state else city
 
-        grid_url = f"https://api.weather.gov/gridpoints/{wfo}/{grid_x},{grid_y}"
+        hourly_url = props.get("forecastHourly") or f"https://api.weather.gov/gridpoints/{wfo}/{grid_x},{grid_y}/forecast/hourly"
+        stations_url = props.get("observationStations") or f"https://api.weather.gov/gridpoints/{wfo}/{grid_x},{grid_y}/stations"
         alerts_url = f"https://api.weather.gov/alerts/active?point={lat},{lon}"
         radar_url = "https://api.rainviewer.com/public/weather-maps.json"
 
-        grid_task = client.get(grid_url, headers=NWS_HEADERS)
-        alerts_task = client.get(alerts_url, headers=NWS_HEADERS)
-        radar_task = client.get(radar_url)
+        hourly_res, stations_res, alerts_res, radar_res = await asyncio.gather(
+            client.get(hourly_url, headers=NWS_HEADERS),
+            client.get(stations_url, headers=NWS_HEADERS),
+            client.get(alerts_url, headers=NWS_HEADERS),
+            client.get(radar_url),
+            return_exceptions=True
+        )
 
-        responses = await asyncio.gather(grid_task, alerts_task, radar_task, return_exceptions=True)
-        grid_res, alerts_res, radar_res = responses
+        if isinstance(hourly_res, Exception) or hourly_res.status_code != 200:
+            raise HTTPException(status_code=502, detail="Failed to fetch NWS hourly forecast.")
 
-        if isinstance(grid_res, Exception) or grid_res.status_code != 200:
-            raise HTTPException(status_code=502, detail="Failed to fetch raw NWS grid telemetry.")
+        hourly_periods = hourly_res.json().get("properties", {}).get("periods", [])
 
-        grid_json = grid_res.json().get("properties", {})
+        # Fetch live sensor reading from nearest NWS station (e.g., KLAF)
+        obs_props = None
+        if not isinstance(stations_res, Exception) and stations_res.status_code == 200:
+            station_features = stations_res.json().get("features", [])
+            if station_features:
+                station_id = station_features[0].get("properties", {}).get("stationIdentifier")
+                if station_id:
+                    obs_url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
+                    obs_res = await client.get(obs_url, headers=NWS_HEADERS)
+                    if obs_res.status_code == 200:
+                        obs_props = obs_res.json().get("properties", {})
 
         active_alert = None
         if not isinstance(alerts_res, Exception) and alerts_res.status_code == 200:
@@ -98,10 +114,42 @@ async def get_weather(
             if past_frames:
                 latest_radar_path = past_frames[-1].get("path")
 
-        meteogram_points = parse_nws_grid_series(grid_json)
-        current = meteogram_points[0] if meteogram_points else None
-        current_temp = current["tempF"] if current else 68.0
-        current_dew = current["dewPointF"] if current else 55.0
+        meteogram_points = parse_nws_hourly_periods(hourly_periods)
+        fallback = meteogram_points[0] if meteogram_points else None
+
+        obs_temp_c = obs_props.get("temperature", {}).get("value") if obs_props else None
+        obs_dew_c = obs_props.get("dewpoint", {}).get("value") if obs_props else None
+        obs_rh = obs_props.get("relativeHumidity", {}).get("value") if obs_props else None
+        obs_wind_obj = obs_props.get("windSpeed", {}) if obs_props else {}
+        obs_wind_val = obs_wind_obj.get("value")
+
+        current_temp = (
+            round((obs_temp_c * 9.0 / 5.0) + 32.0, 1)
+            if obs_temp_c is not None
+            else (fallback["tempF"] if fallback else 68.0)
+        )
+        current_dew = (
+            round((obs_dew_c * 9.0 / 5.0) + 32.0, 1)
+            if obs_dew_c is not None
+            else (fallback["dewPointF"] if fallback else 55.0)
+        )
+        current_rh = (
+            int(round(obs_rh))
+            if obs_rh is not None
+            else (fallback["relativeHumidity"] if fallback else 60)
+        )
+
+        if obs_wind_val is not None:
+            unit_code = str(obs_wind_obj.get("unitCode", ""))
+            if "m_s" in unit_code:
+                current_wind = round(obs_wind_val * 2.23694, 1)
+            elif "kn" in unit_code:
+                current_wind = round(obs_wind_val * 1.15078, 1)
+            else:
+                current_wind = round(obs_wind_val * 0.621371, 1)
+        else:
+            current_wind = 0.0 if obs_temp_c is not None else (fallback["windSpeedMph"] if fallback else 0.0)
+
         lcl_meters = calculate_lcl(current_temp, current_dew)
 
         return {
@@ -112,8 +160,8 @@ async def get_weather(
             "current": {
                 "temperatureF": current_temp,
                 "dewPointF": current_dew,
-                "relativeHumidity": current["relativeHumidity"] if current else 60,
-                "windSpeedMph": current["windSpeedMph"] if current else 5.0,
+                "relativeHumidity": current_rh,
+                "windSpeedMph": current_wind,
                 "cloudBaseMeters": round(lcl_meters, 1)
             },
             "activeAlertHeadline": active_alert,
@@ -131,7 +179,6 @@ async def get_atmospheric_levels(
     Fetches multi-level atmospheric slices across mandatory millibar pressure altitudes
     (1000, 925, 850, 700, 500, 300, 250 hPa) for vertical soundings and wind shear calculation.
     """
-    # Parameters for Open-Meteo GFS pressure level variables
     variables = [
         "temperature_1000hPa", "temperature_925hPa", "temperature_850hPa", "temperature_700hPa", "temperature_500hPa", "temperature_300hPa", "temperature_250hPa",
         "dewpoint_1000hPa", "dewpoint_925hPa", "dewpoint_850hPa", "dewpoint_700hPa", "dewpoint_500hPa", "dewpoint_300hPa", "dewpoint_250hPa",
@@ -139,7 +186,7 @@ async def get_atmospheric_levels(
         "winddirection_1000hPa", "winddirection_850hPa", "winddirection_700hPa", "winddirection_500hPa", "winddirection_250hPa",
         "geopotential_height_850hPa", "geopotential_height_500hPa", "geopotential_height_250hPa"
     ]
-    
+
     query_str = ",".join(variables)
     open_meteo_url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
@@ -155,7 +202,6 @@ async def get_atmospheric_levels(
         except httpx.RequestError as exc:
             raise HTTPException(status_code=502, detail=f"Failed to contact isobaric model provider: {str(exc)}")
 
-    # Extract current sounding slice (index 0 corresponds to the current hour)
     levels = [1000, 925, 850, 700, 500, 300, 250]
     profile = []
 
@@ -183,7 +229,6 @@ async def get_atmospheric_levels(
             "geopotentialHeightMeters": geo_m
         })
 
-    # Calculate 0-6 km Bulk Wind Shear indicator (Surface to 500 hPa delta)
     sfc_wind = profile[0].get("windSpeedMph") or 0.0
     mid_wind = next((p.get("windSpeedMph") or 0.0 for p in profile if p["pressureMbar"] == 500), 0.0)
     bulk_shear_estimate = abs(mid_wind - sfc_wind)
@@ -195,52 +240,55 @@ async def get_atmospheric_levels(
     }
 
 
-def parse_nws_grid_series(props: Dict[str, Any]) -> List[Dict[str, Any]]:
-    temp_vals = props.get("temperature", {}).get("values", [])
-    dew_vals = props.get("dewpoint", {}).get("values", [])
-    rh_vals = props.get("relativeHumidity", {}).get("values", [])
-    pop_vals = props.get("probabilityOfPrecipitation", {}).get("values", [])
-    wind_vals = props.get("windSpeed", {}).get("values", [])
-    gust_vals = props.get("windGust", {}).get("values", [])
-    weather_vals = props.get("weather", {}).get("values", [])
+# ==================== CHANGED SECTION 2: Hourly Parser ====================
+def parse_wind_mph(wind_raw: Any) -> float:
+    """Extracts mph from NWS strings like '5 mph', '5 to 10 mph', or quantitative dicts."""
+    if isinstance(wind_raw, dict):
+        val = wind_raw.get("value")
+        return round(float(val) * 0.621371, 1) if val is not None else 0.0
+    nums = [float(tok) for tok in str(wind_raw).split() if tok.replace(".", "", 1).isdigit()]
+    return round(nums[-1], 1) if nums else 0.0
 
+
+def parse_nws_hourly_periods(periods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     results = []
-    total_hours = min(len(temp_vals), 48)
-
-    for i in range(total_hours):
-        raw_valid_time = temp_vals[i].get("validTime", "")
-        hour_label = f"{i}h"
+    for p in periods[:48]:
+        start_time = p.get("startTime", "")
+        hour_label = "hr"
         try:
-            iso_str = raw_valid_time.split("/")[0][:19]
-            dt = datetime.fromisoformat(iso_str)
+            # Keeps the local timezone offset (e.g., -05:00 EST) intact
+            dt = datetime.fromisoformat(start_time)
             hour_label = dt.strftime("%I%p").lstrip("0").lower()
         except Exception:
             pass
 
-        temp_c = temp_vals[i].get("value") or 15.0
-        dew_c = (dew_vals[i].get("value") if i < len(dew_vals) else None) or (temp_c - 5.0)
-        rh = int(rh_vals[i].get("value") or 60) if i < len(rh_vals) else 60
-        pop = int(pop_vals[i].get("value") or 0) if i < len(pop_vals) else 0
-        wind_kmh = (wind_vals[i].get("value") if i < len(wind_vals) else None) or 10.0
-        gust_kmh = (gust_vals[i].get("value") if i < len(gust_vals) else None)
+        temp_val = float(p.get("temperature", 60))
+        temp_f = round((temp_val * 9.0 / 5.0) + 32.0, 1) if p.get("temperatureUnit") == "C" else round(temp_val, 1)
 
-        has_thunder = False
-        if i < len(weather_vals):
-            phenomena = weather_vals[i].get("value", [])
-            for item in phenomena:
-                w_str = str(item.get("weather", "")).lower()
-                if "thunderstorm" in w_str:
-                    has_thunder = True
-                    break
+        dew_c = p.get("dewpoint", {}).get("value")
+        dew_f = round((dew_c * 9.0 / 5.0) + 32.0, 1) if dew_c is not None else round(temp_f - 10.0, 1)
+
+        rh_val = p.get("relativeHumidity", {}).get("value")
+        rh = int(round(rh_val)) if rh_val is not None else 60
+
+        pop_val = p.get("probabilityOfPrecipitation", {}).get("value")
+        pop = int(round(pop_val)) if pop_val is not None else 0
+
+        wind_mph = parse_wind_mph(p.get("windSpeed", "0 mph"))
+        gust_raw = p.get("windGust")
+        gust_mph = parse_wind_mph(gust_raw) if gust_raw else None
+
+        short_fcst = str(p.get("shortForecast", "")).lower()
+        has_thunder = "thunder" in short_fcst or "t-storm" in short_fcst
 
         results.append({
             "hourLabel": hour_label,
-            "tempF": round((temp_c * 9.0 / 5.0) + 32.0, 1),
-            "dewPointF": round((dew_c * 9.0 / 5.0) + 32.0, 1),
+            "tempF": temp_f,
+            "dewPointF": dew_f,
             "relativeHumidity": rh,
             "popPercent": pop,
-            "windSpeedMph": round(wind_kmh * 0.621371, 1),
-            "windGustMph": round(gust_kmh * 0.621371, 1) if gust_kmh else None,
+            "windSpeedMph": wind_mph,
+            "windGustMph": gust_mph,
             "hasThunder": has_thunder
         })
 
