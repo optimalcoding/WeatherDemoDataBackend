@@ -39,14 +39,13 @@ def root():
     }
 
 
-# ==================== CHANGED SECTION 1: get_weather ====================
 @app.get("/api/weather")
 async def get_weather(
     lat: float = Query(..., description="Latitude coordinate", ge=-90, le=90),
     lon: float = Query(..., description="Longitude coordinate", ge=-180, le=180)
 ):
     """
-    Primary aggregation endpoint for live ASOS station conditions (e.g., KLAF),
+    Primary aggregation endpoint for live ASOS station conditions (e.g., KLAF, KEWR),
     local-time 48h meteogram, active watches/warnings, and RainViewer radar loop timestamps.
     """
     async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
@@ -90,17 +89,24 @@ async def get_weather(
 
         hourly_periods = hourly_res.json().get("properties", {}).get("periods", [])
 
-        # Fetch live sensor reading from nearest NWS station (e.g., KLAF)
+        # Check up to 3 nearby stations until we find one with active temp AND wind sensors
         obs_props = None
         if not isinstance(stations_res, Exception) and stations_res.status_code == 200:
             station_features = stations_res.json().get("features", [])
-            if station_features:
-                station_id = station_features[0].get("properties", {}).get("stationIdentifier")
+            for feat in station_features[:3]:
+                station_id = feat.get("properties", {}).get("stationIdentifier")
                 if station_id:
                     obs_url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
                     obs_res = await client.get(obs_url, headers=NWS_HEADERS)
                     if obs_res.status_code == 200:
-                        obs_props = obs_res.json().get("properties", {})
+                        candidate = obs_res.json().get("properties", {})
+                        if candidate.get("temperature", {}).get("value") is not None:
+                            if obs_props is None:
+                                obs_props = candidate
+                            # Prefer the first station that also reports live wind
+                            if candidate.get("windSpeed", {}).get("value") is not None:
+                                obs_props = candidate
+                                break
 
         active_alert = None
         if not isinstance(alerts_res, Exception) and alerts_res.status_code == 200:
@@ -148,9 +154,20 @@ async def get_weather(
             else:
                 current_wind = round(obs_wind_val * 0.621371, 1)
         else:
-            current_wind = 0.0 if obs_temp_c is not None else (fallback["windSpeedMph"] if fallback else 0.0)
+            # Missing anemometer reading -> fall back to hourly forecast wind, not 0.0
+            current_wind = fallback["windSpeedMph"] if fallback else 0.0
 
         lcl_meters = calculate_lcl(current_temp, current_dew)
+
+        obs_wind_dir = obs_props.get("windDirection", {}).get("value") if obs_props else None
+        fallback_dir = hourly_periods[0].get("windDirection", "VRB") if hourly_periods else "VRB"
+
+        if current_wind == 0.0:
+            current_wind_dir = "Calm"
+        elif obs_wind_val is not None and obs_wind_dir is not None:
+            current_wind_dir = deg_to_compass(float(obs_wind_dir))
+        else:
+            current_wind_dir = fallback_dir
 
         return {
             "locationName": location_display,
@@ -162,6 +179,7 @@ async def get_weather(
                 "dewPointF": current_dew,
                 "relativeHumidity": current_rh,
                 "windSpeedMph": current_wind,
+                "windDirection": current_wind_dir,
                 "cloudBaseMeters": round(lcl_meters, 1)
             },
             "activeAlertHeadline": active_alert,
@@ -240,7 +258,6 @@ async def get_atmospheric_levels(
     }
 
 
-# ==================== CHANGED SECTION 2: Hourly Parser ====================
 def parse_wind_mph(wind_raw: Any) -> float:
     """Extracts mph from NWS strings like '5 mph', '5 to 10 mph', or quantitative dicts."""
     if isinstance(wind_raw, dict):
@@ -293,6 +310,15 @@ def parse_nws_hourly_periods(periods: List[Dict[str, Any]]) -> List[Dict[str, An
         })
 
     return results
+
+
+def deg_to_compass(deg: float) -> str:
+    dirs = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"
+    ]
+    idx = int((deg + 11.25) // 22.5) % 16
+    return f"{dirs[idx]} ({int(round(deg))}°)"
 
 
 def calculate_lcl(temp_f: float, dew_point_f: float) -> float:
